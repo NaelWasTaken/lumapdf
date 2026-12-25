@@ -1,0 +1,47 @@
+name: Build LumaPDF (Windows)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Typecheck (cargo check)
+        run: cargo check --all-targets
+
+      - name: Lint (cargo clippy)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (cargo test)
+        run: cargo test --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload lumapdf.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumapdf-windows-x64
+          path: target/release/lumapdf.exe
+          if-no-files-found: error
+          retention-days: 14
