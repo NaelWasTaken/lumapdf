@@ -256,7 +256,7 @@ impl LumaPdfApp {
             .frame(
                 Frame::none()
                     .fill(p.toolbar)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(Margin::symmetric(12.0, 0.0)),
             )
             .show(ctx, |ui| {
@@ -441,7 +441,7 @@ impl LumaPdfApp {
             .frame(
                 Frame::none()
                     .fill(p.sidebar)
-                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(Margin::symmetric(14.0, 16.0)),
             )
             .show(ctx, |ui| {
@@ -482,7 +482,7 @@ impl LumaPdfApp {
 
             Frame::none()
                 .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.border_subtle))
+                .stroke(Stroke::new(1.0_f32, p.border_subtle))
                 .rounding(Rounding::same(RADIUS_CARD))
                 .inner_margin(Margin::symmetric(48.0, 44.0))
                 .show(ui, |ui| {
@@ -591,7 +591,7 @@ impl LumaPdfApp {
                         } else {
                             Color32::WHITE
                         })
-                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
                         .rounding(Rounding::same(6.0))
                         .shadow(Shadow {
                             offset: egui::vec2(0.0, 6.0),
@@ -669,7 +669,7 @@ impl eframe::App for LumaPdfApp {
 fn draw_document_icon(ui: &mut egui::Ui, color: Color32) {
     let size = Vec2::new(42.0, 52.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let stroke = Stroke::new(2.0, color);
+    let stroke = Stroke::new(2.0_f32, color);
     let fold = 12.0;
 
     let outline = vec![

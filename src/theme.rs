@@ -33,7 +33,6 @@ impl ReaderTheme {
                 ink_primary: Color32::from_rgb(0x1D, 0x1D, 0x1F),
                 ink_muted: Color32::from_rgb(0x6E, 0x6E, 0x73),
                 accent: Color32::from_rgb(0x00, 0x71, 0xE3),
-                accent_hover: Color32::from_rgb(0x00, 0x77, 0xED),
                 border_subtle: Color32::from_rgb(0xE5, 0xE5, 0xEA),
                 item_hover: Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 0x0A),
                 item_active: Color32::from_rgba_unmultiplied(0x00, 0x71, 0xE3, 0x1A),
@@ -49,7 +48,6 @@ impl ReaderTheme {
                 ink_primary: Color32::from_rgb(0x3B, 0x2F, 0x2F),
                 ink_muted: Color32::from_rgb(0x75, 0x65, 0x58),
                 accent: Color32::from_rgb(0x9A, 0x5B, 0x13),
-                accent_hover: Color32::from_rgb(0xB0, 0x68, 0x18),
                 border_subtle: Color32::from_rgb(0xDE, 0xD2, 0xBE),
                 item_hover: Color32::from_rgba_unmultiplied(0x3B, 0x2F, 0x2F, 0x0D),
                 item_active: Color32::from_rgba_unmultiplied(0x9A, 0x5B, 0x13, 0x1E),
@@ -65,7 +63,6 @@ impl ReaderTheme {
                 ink_primary: Color32::from_rgb(0xF5, 0xF5, 0xF7),
                 ink_muted: Color32::from_rgb(0x98, 0x98, 0x9D),
                 accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
-                accent_hover: Color32::from_rgb(0x29, 0x94, 0xFF),
                 border_subtle: Color32::from_rgb(0x3A, 0x3A, 0x3C),
                 item_hover: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x12),
                 item_active: Color32::from_rgba_unmultiplied(0x0A, 0x84, 0xFF, 0x2E),
@@ -86,7 +83,6 @@ pub struct Palette {
     pub ink_primary: Color32,
     pub ink_muted: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub border_subtle: Color32,
     pub item_hover: Color32,
     pub item_active: Color32,
@@ -137,31 +133,31 @@ pub fn apply_theme(ctx: &egui::Context, theme: ReaderTheme) {
     visuals.extreme_bg_color = p.surface;
     visuals.faint_bg_color = p.item_hover;
     visuals.window_rounding = Rounding::same(RADIUS_CONTROL);
-    visuals.window_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_subtle);
 
     visuals.selection.bg_fill = p.item_active;
-    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
 
     visuals.widgets.noninteractive.bg_fill = p.canvas;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink_primary);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.ink_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border_subtle);
     visuals.widgets.noninteractive.rounding = Rounding::same(RADIUS_CONTROL);
 
     visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink_primary);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.ink_primary);
     visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.rounding = Rounding::same(RADIUS_CONTROL);
 
     visuals.widgets.hovered.bg_fill = p.item_hover;
     visuals.widgets.hovered.weak_bg_fill = p.item_hover;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink_primary);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.ink_primary);
     visuals.widgets.hovered.bg_stroke = Stroke::NONE;
     visuals.widgets.hovered.rounding = Rounding::same(RADIUS_CONTROL);
 
     visuals.widgets.active.bg_fill = p.item_active;
     visuals.widgets.active.weak_bg_fill = p.item_active;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.active.bg_stroke = Stroke::NONE;
     visuals.widgets.active.rounding = Rounding::same(RADIUS_CONTROL);
 
