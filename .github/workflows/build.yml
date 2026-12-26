@@ -3,12 +3,13 @@ name: Build LumaPDF (Windows)
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -56,3 +57,14 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zipName = "lumapdf-$tag-windows-x64.zip"
+          Compress-Archive -Path "dist/*" -DestinationPath $zipName -Force
+          gh release create $tag $zipName --title "LumaPDF $tag" --generate-notes
