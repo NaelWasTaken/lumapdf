@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Frame, Key, Layout, Margin, RichText, Rounding, Sense, Shadow,
@@ -20,6 +21,8 @@ const BASE_PAGE_WIDTH: f32 = 680.0_f32;
 const MIN_ZOOM: f32 = 0.5_f32;
 const MAX_ZOOM: f32 = 3.0_f32;
 const ZOOM_STEP: f32 = 0.1_f32;
+const ZOOM_EPSILON: f32 = 0.0005_f32;
+const ZOOM_RENDER_DEBOUNCE: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ViewMode {
@@ -77,6 +80,7 @@ struct DocumentSession {
     page_cache: HashMap<usize, CachedPage>,
     render_errors: HashMap<usize, String>,
     pending_scroll_to_page: Option<usize>,
+    last_zoom_change: Option<Instant>,
 }
 
 impl DocumentSession {
@@ -113,6 +117,7 @@ impl DocumentSession {
             page_cache: HashMap::new(),
             render_errors: HashMap::new(),
             pending_scroll_to_page: None,
+            last_zoom_change: None,
         })
     }
 
@@ -126,9 +131,23 @@ impl DocumentSession {
     }
 
     fn set_zoom(&mut self, zoom: f32) {
+        if !zoom.is_finite() {
+            return;
+        }
         let clamped = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        if (self.zoom - clamped).abs() > f32::EPSILON {
+        if (self.zoom - clamped).abs() > ZOOM_EPSILON {
             self.zoom = clamped;
+            self.last_zoom_change = Some(Instant::now());
+        }
+    }
+
+    fn is_zoom_settling(&self) -> Option<Duration> {
+        let changed_at = self.last_zoom_change?;
+        let elapsed = changed_at.elapsed();
+        if elapsed < ZOOM_RENDER_DEBOUNCE {
+            Some(ZOOM_RENDER_DEBOUNCE - elapsed)
+        } else {
+            None
         }
     }
 
@@ -151,13 +170,23 @@ impl DocumentSession {
         renders_done: &mut usize,
     ) {
         let zoom_key = self.zoom_key();
-        if let Some(cached) = self.page_cache.get(&page_number) {
+        let has_cached = if let Some(cached) = self.page_cache.get(&page_number) {
             if cached.zoom_key == zoom_key {
                 return;
             }
-        }
+            true
+        } else {
+            false
+        };
         if self.render_errors.contains_key(&page_number) {
             return;
+        }
+        // Keep pinching silky-smooth on the GPU; re-render crisply once zoom settles.
+        if has_cached {
+            if let Some(remaining) = self.is_zoom_settling() {
+                ctx.request_repaint_after(remaining + Duration::from_millis(16));
+                return;
+            }
         }
         if *renders_done >= MAX_RENDERS_PER_FRAME {
             // Keep UI responsive and render the next visible page on the next frame.
@@ -342,8 +371,7 @@ impl LumaPdfApp {
             reset_zoom,
             zoom_in,
             zoom_out,
-            scroll_delta_y,
-            cmd_held,
+            zoom_delta,
             esc,
             prev,
             next,
@@ -356,8 +384,7 @@ impl LumaPdfApp {
                 cmd && i.key_pressed(Key::Num0),
                 cmd && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 cmd && i.key_pressed(Key::Minus),
-                i.smooth_scroll_delta.y,
-                cmd,
+                i.zoom_delta(),
                 i.key_pressed(Key::Escape),
                 !typing && (i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)),
                 !typing && (i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)),
@@ -394,8 +421,12 @@ impl LumaPdfApp {
             if zoom_out {
                 doc.set_zoom(doc.zoom - ZOOM_STEP);
             }
-            if cmd_held && scroll_delta_y.abs() > 0.1_f32 {
-                doc.set_zoom(doc.zoom + (scroll_delta_y * 0.002_f32));
+            // Handles both trackpad pinch gestures and Ctrl+Scroll without double-zooming.
+            if zoom_delta.is_finite()
+                && zoom_delta > 0.0_f32
+                && (zoom_delta - 1.0_f32).abs() > ZOOM_EPSILON
+            {
+                doc.set_zoom(doc.zoom * zoom_delta);
             }
             if prev && doc.current_page > 1 {
                 doc.set_page(doc.current_page - 1, true);
@@ -891,9 +922,15 @@ fn render_single_page_viewport(
     let mut renders_done = 0_usize;
     doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
 
-    // Flip whole page on vertical wheel when Ctrl is not held.
-    let (wheel_y, cmd_held) = ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.command));
-    if !cmd_held && wheel_y.abs() > 12.0_f32 {
+    // Flip whole page on vertical wheel when not zooming or holding Ctrl.
+    let (wheel_y, cmd_held, zooming) = ctx.input(|i| {
+        (
+            i.smooth_scroll_delta.y,
+            i.modifiers.command,
+            (i.zoom_delta() - 1.0_f32).abs() > ZOOM_EPSILON,
+        )
+    });
+    if !cmd_held && !zooming && wheel_y.abs() > 12.0_f32 {
         if wheel_y < 0.0_f32 && doc.current_page < doc.total_pages {
             doc.set_page(doc.current_page + 1, false);
         } else if wheel_y > 0.0_f32 && doc.current_page > 1 {
