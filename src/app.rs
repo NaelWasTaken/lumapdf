@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -5,15 +6,52 @@ use eframe::egui::{
     Stroke, TextureHandle, Vec2,
 };
 
+use crate::config::{AppConfig, SavedViewMode};
 use crate::pdf_engine::PdfEngine;
 use crate::theme::{
     self, Palette, ReaderTheme, RADIUS_CARD, RADIUS_CONTROL, SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
 };
 
 const MAX_RECENT_FILES: usize = 5;
-const MIN_ZOOM: f32 = 0.5;
-const MAX_ZOOM: f32 = 3.0;
-const ZOOM_STEP: f32 = 0.1;
+const MAX_CACHED_PAGES: usize = 10;
+const MAX_RENDERS_PER_FRAME: usize = 1;
+const PAGE_GAP: f32 = 20.0_f32;
+const BASE_PAGE_WIDTH: f32 = 680.0_f32;
+const MIN_ZOOM: f32 = 0.5_f32;
+const MAX_ZOOM: f32 = 3.0_f32;
+const ZOOM_STEP: f32 = 0.1_f32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ViewMode {
+    #[default]
+    Continuous,
+    SinglePage,
+}
+
+impl ViewMode {
+    const ALL: [ViewMode; 2] = [ViewMode::Continuous, ViewMode::SinglePage];
+
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Continuous => "Continuous Scroll",
+            ViewMode::SinglePage => "Single Page",
+        }
+    }
+
+    fn from_saved(saved: SavedViewMode) -> Self {
+        match saved {
+            SavedViewMode::Continuous => ViewMode::Continuous,
+            SavedViewMode::SinglePage => ViewMode::SinglePage,
+        }
+    }
+
+    fn to_saved(self) -> SavedViewMode {
+        match self {
+            ViewMode::Continuous => SavedViewMode::Continuous,
+            ViewMode::SinglePage => SavedViewMode::SinglePage,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct RecentEntry {
@@ -22,17 +60,23 @@ struct RecentEntry {
     page_count_label: String,
 }
 
+struct CachedPage {
+    zoom_key: u32,
+    texture: TextureHandle,
+}
+
 struct DocumentSession {
     path: PathBuf,
     file_name: String,
     current_page: usize,
     total_pages: usize,
+    page_aspects: Vec<f32>,
     page_input: String,
     zoom: f32,
     outline: Vec<(String, usize)>,
-    rendered_key: Option<(usize, u32)>,
-    page_texture: Option<TextureHandle>,
-    render_error: Option<String>,
+    page_cache: HashMap<usize, CachedPage>,
+    render_errors: HashMap<usize, String>,
+    pending_scroll_to_page: Option<usize>,
 }
 
 impl DocumentSession {
@@ -55,28 +99,29 @@ impl DocumentSession {
             return Err(format!("File not found: {file_name}"));
         }
 
-        let (total_pages, outline) = engine.document_info(&path)?;
+        let meta = engine.document_info(&path)?;
 
         Ok(Self {
             path,
             file_name,
             current_page: 1,
-            total_pages,
+            total_pages: meta.total_pages,
+            page_aspects: meta.page_aspects,
             page_input: "1".to_owned(),
-            zoom: 1.0,
-            outline,
-            rendered_key: None,
-            page_texture: None,
-            render_error: None,
+            zoom: 1.0_f32,
+            outline: meta.outline,
+            page_cache: HashMap::new(),
+            render_errors: HashMap::new(),
+            pending_scroll_to_page: None,
         })
     }
 
-    fn set_page(&mut self, page: usize) {
+    fn set_page(&mut self, page: usize, jump_scroll: bool) {
         let clamped = page.clamp(1, self.total_pages);
-        if self.current_page != clamped {
-            self.current_page = clamped;
-            self.page_input = clamped.to_string();
-            self.rendered_key = None;
+        self.current_page = clamped;
+        self.page_input = clamped.to_string();
+        if jump_scroll {
+            self.pending_scroll_to_page = Some(clamped);
         }
     }
 
@@ -87,31 +132,73 @@ impl DocumentSession {
         }
     }
 
-    fn ensure_page_rendered(&mut self, ctx: &egui::Context, engine: &PdfEngine) {
-        let zoom_key = (self.zoom * 100.0_f32).round() as u32;
-        let key = (self.current_page, zoom_key);
-        if self.rendered_key == Some(key) {
+    fn zoom_key(&self) -> u32 {
+        (self.zoom * 100.0_f32).round() as u32
+    }
+
+    fn page_aspect(&self, page_number: usize) -> f32 {
+        self.page_aspects
+            .get(page_number.saturating_sub(1))
+            .copied()
+            .unwrap_or(1.414_f32)
+    }
+
+    fn ensure_page_rendered(
+        &mut self,
+        ctx: &egui::Context,
+        engine: &PdfEngine,
+        page_number: usize,
+        renders_done: &mut usize,
+    ) {
+        let zoom_key = self.zoom_key();
+        if let Some(cached) = self.page_cache.get(&page_number) {
+            if cached.zoom_key == zoom_key {
+                return;
+            }
+        }
+        if self.render_errors.contains_key(&page_number) {
+            return;
+        }
+        if *renders_done >= MAX_RENDERS_PER_FRAME {
+            // Keep UI responsive and render the next visible page on the next frame.
+            ctx.request_repaint();
             return;
         }
 
+        *renders_done += 1;
         let ppp = ctx.pixels_per_point();
-        match engine.render_page_texture(ctx, &self.path, self.current_page, self.zoom, ppp) {
+        match engine.render_page_texture(ctx, &self.path, page_number, self.zoom, ppp) {
             Ok(texture) => {
-                self.page_texture = Some(texture);
-                self.render_error = None;
-                self.rendered_key = Some(key);
+                self.page_cache
+                    .insert(page_number, CachedPage { zoom_key, texture });
+                self.evict_far_pages(self.current_page);
             }
             Err(err) => {
-                self.page_texture = None;
-                self.render_error = Some(err);
-                self.rendered_key = Some(key);
+                self.render_errors.insert(page_number, err);
+            }
+        }
+    }
+
+    fn evict_far_pages(&mut self, center_page: usize) {
+        while self.page_cache.len() > MAX_CACHED_PAGES {
+            let farthest = self
+                .page_cache
+                .keys()
+                .copied()
+                .max_by_key(|p| p.abs_diff(center_page));
+            if let Some(key) = farthest {
+                self.page_cache.remove(&key);
+            } else {
+                break;
             }
         }
     }
 }
 
 pub struct LumaPdfApp {
+    config: AppConfig,
     theme: ReaderTheme,
+    view_mode: ViewMode,
     pdf_engine: Option<PdfEngine>,
     document: Option<DocumentSession>,
     recent_files: Vec<RecentEntry>,
@@ -124,7 +211,23 @@ pub struct LumaPdfApp {
 
 impl LumaPdfApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let theme = ReaderTheme::Light;
+        let config = AppConfig::load();
+        let theme = config.theme;
+        let view_mode = ViewMode::from_saved(config.view_mode);
+        let sidebar_open = config.sidebar_open;
+        let recent_files = config
+            .recent_paths
+            .iter()
+            .filter_map(|path| {
+                let display_name = path.file_name()?.to_string_lossy().into_owned();
+                Some(RecentEntry {
+                    path: path.clone(),
+                    display_name,
+                    page_count_label: "PDF document".to_owned(),
+                })
+            })
+            .collect();
+
         theme::apply_theme(&cc.egui_ctx, theme);
 
         let (pdf_engine, error_message) = match PdfEngine::load_from_exe_dir() {
@@ -133,11 +236,13 @@ impl LumaPdfApp {
         };
 
         let mut app = Self {
+            config,
             theme,
+            view_mode,
             pdf_engine,
             document: None,
-            recent_files: Vec::new(),
-            sidebar_open: false,
+            recent_files,
+            sidebar_open,
             search_open: false,
             search_query: String::new(),
             focus_search_next_frame: false,
@@ -151,10 +256,18 @@ impl LumaPdfApp {
         app
     }
 
+    fn save_config(&mut self) {
+        self.config.theme = self.theme;
+        self.config.view_mode = self.view_mode.to_saved();
+        self.config.sidebar_open = self.sidebar_open;
+        self.config.save();
+    }
+
     fn set_theme(&mut self, ctx: &egui::Context, theme: ReaderTheme) {
         if self.theme != theme {
             self.theme = theme;
             theme::apply_theme(ctx, theme);
+            self.save_config();
         }
     }
 
@@ -179,6 +292,8 @@ impl LumaPdfApp {
         match DocumentSession::from_path(path, engine) {
             Ok(doc) => {
                 self.push_recent(&doc.path, &doc.file_name, doc.total_pages);
+                self.config.push_recent(&doc.path);
+                self.save_config();
                 self.document = Some(doc);
                 self.error_message = None;
                 self.search_open = false;
@@ -192,7 +307,6 @@ impl LumaPdfApp {
 
     fn close_document(&mut self) {
         self.document = None;
-        self.sidebar_open = false;
         self.search_open = false;
         self.search_query.clear();
         self.error_message = None;
@@ -228,13 +342,13 @@ impl LumaPdfApp {
             reset_zoom,
             zoom_in,
             zoom_out,
-            scroll_zoom_delta,
+            scroll_delta_y,
+            cmd_held,
             esc,
             prev,
             next,
         ) = ctx.input(|i| {
             let cmd = i.modifiers.command;
-            let scroll_zoom = if cmd { i.smooth_scroll_delta.y } else { 0.0 };
             (
                 cmd && i.key_pressed(Key::O),
                 cmd && i.key_pressed(Key::B),
@@ -242,7 +356,8 @@ impl LumaPdfApp {
                 cmd && i.key_pressed(Key::Num0),
                 cmd && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 cmd && i.key_pressed(Key::Minus),
-                scroll_zoom,
+                i.smooth_scroll_delta.y,
+                cmd,
                 i.key_pressed(Key::Escape),
                 !typing && (i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp)),
                 !typing && (i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown)),
@@ -261,16 +376,17 @@ impl LumaPdfApp {
             }
         }
 
+        let mut sidebar_toggled = false;
         if let Some(doc) = self.document.as_mut() {
             if toggle_sidebar {
-                self.sidebar_open = !self.sidebar_open;
+                sidebar_toggled = true;
             }
             if toggle_search {
                 self.search_open = true;
                 self.focus_search_next_frame = true;
             }
             if reset_zoom {
-                doc.set_zoom(1.0);
+                doc.set_zoom(1.0_f32);
             }
             if zoom_in {
                 doc.set_zoom(doc.zoom + ZOOM_STEP);
@@ -278,22 +394,28 @@ impl LumaPdfApp {
             if zoom_out {
                 doc.set_zoom(doc.zoom - ZOOM_STEP);
             }
-            if scroll_zoom_delta.abs() > 0.1 {
-                doc.set_zoom(doc.zoom + (scroll_zoom_delta * 0.002));
+            if cmd_held && scroll_delta_y.abs() > 0.1_f32 {
+                doc.set_zoom(doc.zoom + (scroll_delta_y * 0.002_f32));
             }
             if prev && doc.current_page > 1 {
-                doc.set_page(doc.current_page - 1);
+                doc.set_page(doc.current_page - 1, true);
             }
             if next && doc.current_page < doc.total_pages {
-                doc.set_page(doc.current_page + 1);
+                doc.set_page(doc.current_page + 1, true);
             }
+        }
+        if sidebar_toggled {
+            self.sidebar_open = !self.sidebar_open;
+            self.save_config();
         }
     }
 
     fn render_toolbar(&mut self, ctx: &egui::Context, p: Palette) {
         let mut pending_open = false;
         let mut pending_close = false;
+        let mut pending_toggle_sidebar = false;
         let mut pending_theme: Option<ReaderTheme> = None;
+        let mut pending_view_mode: Option<ViewMode> = None;
 
         egui::TopBottomPanel::top("lumapdf_toolbar")
             .exact_height(TOOLBAR_HEIGHT)
@@ -306,12 +428,11 @@ impl LumaPdfApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(doc) = self.document.as_mut() {
-                        // Left group: sidebar toggle + page steppers
                         let sidebar_btn = ui
                             .selectable_label(self.sidebar_open, "Sidebar")
                             .on_hover_text("Toggle outline (Ctrl+B)");
                         if sidebar_btn.clicked() {
-                            self.sidebar_open = !self.sidebar_open;
+                            pending_toggle_sidebar = true;
                         }
 
                         if ui
@@ -319,7 +440,7 @@ impl LumaPdfApp {
                             .on_hover_text("Previous page")
                             .clicked()
                         {
-                            doc.set_page(doc.current_page - 1);
+                            doc.set_page(doc.current_page - 1, true);
                         }
                         if ui
                             .add_enabled(
@@ -329,10 +450,9 @@ impl LumaPdfApp {
                             .on_hover_text("Next page")
                             .clicked()
                         {
-                            doc.set_page(doc.current_page + 1);
+                            doc.set_page(doc.current_page + 1, true);
                         }
 
-                        // Right group anchored cleanly
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.menu_button("•••", |ui| {
                                 if ui.button("Open File...").clicked() {
@@ -342,6 +462,17 @@ impl LumaPdfApp {
                                 if ui.button("Close Document").clicked() {
                                     pending_close = true;
                                     ui.close_menu();
+                                }
+                                ui.separator();
+                                ui.label(RichText::new("View").small().color(p.ink_muted));
+                                for mode in ViewMode::ALL {
+                                    if ui
+                                        .selectable_label(self.view_mode == mode, mode.label())
+                                        .clicked()
+                                    {
+                                        pending_view_mode = Some(mode);
+                                        ui.close_menu();
+                                    }
                                 }
                                 ui.separator();
                                 ui.label(RichText::new("Theme").small().color(p.ink_muted));
@@ -382,7 +513,6 @@ impl LumaPdfApp {
                                 self.focus_search_next_frame = true;
                             }
 
-                            // Center group: safely constrained left-to-right to avoid overlap
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add_space(8.0);
                                 ui.add(
@@ -402,7 +532,7 @@ impl LumaPdfApp {
                                 );
                                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                     if let Ok(parsed) = doc.page_input.trim().parse::<usize>() {
-                                        doc.set_page(parsed);
+                                        doc.set_page(parsed, true);
                                     } else {
                                         doc.page_input = doc.current_page.to_string();
                                     }
@@ -426,7 +556,7 @@ impl LumaPdfApp {
                                     .on_hover_text("Reset zoom to 100% (Ctrl+0)")
                                     .clicked()
                                 {
-                                    doc.set_zoom(1.0);
+                                    doc.set_zoom(1.0_f32);
                                 }
                                 if ui
                                     .add_enabled(doc.zoom < MAX_ZOOM, egui::Button::new("+"))
@@ -441,6 +571,17 @@ impl LumaPdfApp {
                         ui.label(RichText::new("LumaPDF").strong().color(p.ink_muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.menu_button("•••", |ui| {
+                                ui.label(RichText::new("View").small().color(p.ink_muted));
+                                for mode in ViewMode::ALL {
+                                    if ui
+                                        .selectable_label(self.view_mode == mode, mode.label())
+                                        .clicked()
+                                    {
+                                        pending_view_mode = Some(mode);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
                                 ui.label(RichText::new("Theme").small().color(p.ink_muted));
                                 for candidate in ReaderTheme::ALL {
                                     if ui
@@ -466,8 +607,23 @@ impl LumaPdfApp {
         if pending_close {
             self.close_document();
         }
+        if pending_toggle_sidebar {
+            self.sidebar_open = !self.sidebar_open;
+            self.save_config();
+        }
         if let Some(theme) = pending_theme {
             self.set_theme(ctx, theme);
+        }
+        if let Some(mode) = pending_view_mode {
+            if self.view_mode != mode {
+                self.view_mode = mode;
+                if let Some(doc) = self.document.as_mut() {
+                    if mode == ViewMode::Continuous {
+                        doc.pending_scroll_to_page = Some(doc.current_page);
+                    }
+                }
+                self.save_config();
+            }
         }
     }
 
@@ -486,7 +642,7 @@ impl LumaPdfApp {
                 Frame::none()
                     .fill(p.sidebar)
                     .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(Margin::symmetric(14.0, 16.0)),
+                    .inner_margin(Margin::symmetric(12.0, 14.0)),
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new("Contents").strong().color(p.ink_primary));
@@ -502,25 +658,31 @@ impl LumaPdfApp {
                 }
 
                 let mut clicked_page: Option<usize> = None;
-                for (title, page) in &doc.outline {
-                    let selected = doc.current_page == *page;
-                    let resp = ui.add_sized(
-                        Vec2::new(ui.available_width(), 28.0),
-                        egui::SelectableLabel::new(
-                            selected,
-                            RichText::new(title.as_str()).color(if selected {
-                                p.accent
-                            } else {
-                                p.ink_primary
-                            }),
-                        ),
-                    );
-                    if resp.clicked() {
-                        clicked_page = Some(*page);
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("lumapdf_sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (title, page) in &doc.outline {
+                            let selected = doc.current_page == *page;
+                            let resp = ui.add_sized(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::SelectableLabel::new(
+                                    selected,
+                                    RichText::new(title.as_str()).color(if selected {
+                                        p.accent
+                                    } else {
+                                        p.ink_primary
+                                    }),
+                                ),
+                            );
+                            if resp.clicked() {
+                                clicked_page = Some(*page);
+                            }
+                        }
+                    });
+
                 if let Some(page) = clicked_page {
-                    doc.set_page(page);
+                    doc.set_page(page, true);
                 }
             });
     }
@@ -632,54 +794,172 @@ impl LumaPdfApp {
             return;
         };
 
-        doc.ensure_page_rendered(ctx, engine);
-
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(28.0);
-
-                    if let Some(texture) = doc.page_texture.as_ref() {
-                        let tex_size = texture.size_vec2();
-                        let aspect = if tex_size.x > 0.0_f32 {
-                            tex_size.y / tex_size.x
-                        } else {
-                            1.414_f32
-                        };
-                        let display_width = 680.0_f32 * doc.zoom;
-                        let display_size = Vec2::new(display_width, display_width * aspect);
-
-                        Frame::none()
-                            .fill(Color32::WHITE)
-                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                            .rounding(Rounding::same(4.0))
-                            .shadow(Shadow {
-                                offset: egui::vec2(0.0, 6.0),
-                                blur: 20.0,
-                                spread: 0.0,
-                                color: p.page_shadow,
-                            })
-                            .show(ui, |ui| {
-                                ui.image(egui::load::SizedTexture::new(texture.id(), display_size));
-                            });
-                    } else if let Some(err) = &doc.render_error {
-                        Frame::none()
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                            .rounding(Rounding::same(RADIUS_CARD))
-                            .inner_margin(Margin::symmetric(32.0, 28.0))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Couldn't render page").strong().color(p.error_ink));
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).small().color(p.ink_muted));
-                            });
-                    }
-
-                    ui.add_space(36.0);
-                });
-            });
+        match self.view_mode {
+            ViewMode::Continuous => render_continuous_viewport(ctx, ui, doc, engine, p),
+            ViewMode::SinglePage => render_single_page_viewport(ctx, ui, doc, engine, p),
+        }
     }
+}
+
+fn render_continuous_viewport(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    doc: &mut DocumentSession,
+    engine: &PdfEngine,
+    p: Palette,
+) {
+    let display_width = BASE_PAGE_WIDTH * doc.zoom;
+    let total_pages = doc.total_pages;
+    let mut renders_done = 0_usize;
+
+    // Precompute vertical offset of each page for fast visibility culling & jump-to-page.
+    let mut page_tops = Vec::with_capacity(total_pages);
+    let mut y = 24.0_f32;
+    for page_num in 1..=total_pages {
+        page_tops.push(y);
+        y += display_width * doc.page_aspect(page_num) + PAGE_GAP;
+    }
+
+    let mut scroll_area = egui::ScrollArea::both()
+        .id_salt("lumapdf_continuous_scroll")
+        .auto_shrink([false, false]);
+
+    if let Some(target_page) = doc.pending_scroll_to_page.take() {
+        let target_idx = target_page.saturating_sub(1).min(total_pages.saturating_sub(1));
+        let offset = (page_tops[target_idx] - 20.0_f32).max(0.0_f32);
+        scroll_area = scroll_area.vertical_scroll_offset(offset);
+    }
+
+    let output = scroll_area.show(ui, |ui| {
+        let clip_top = ui.clip_rect().top();
+        let clip_bottom = ui.clip_rect().bottom();
+        let viewport_center_y = (clip_top + clip_bottom) * 0.5_f32;
+        let mut center_page = doc.current_page;
+        let mut best_dist = f32::INFINITY;
+
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0_f32);
+
+            for page_num in 1..=total_pages {
+                let page_height = display_width * doc.page_aspect(page_num);
+                let page_size = Vec2::new(display_width, page_height);
+                let (slot_rect, _) = ui.allocate_exact_size(page_size, Sense::hover());
+
+                let dist = (slot_rect.center().y - viewport_center_y).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    center_page = page_num;
+                }
+
+                let is_near_view = slot_rect.bottom() >= clip_top - page_height
+                    && slot_rect.top() <= clip_bottom + page_height;
+
+                if is_near_view {
+                    doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
+                }
+
+                let is_visible = slot_rect.bottom() >= clip_top - 40.0_f32
+                    && slot_rect.top() <= clip_bottom + 40.0_f32;
+
+                if is_visible {
+                    draw_page_slot(ui, slot_rect, doc, page_num, p);
+                }
+
+                ui.add_space(PAGE_GAP);
+            }
+
+            ui.add_space(16.0_f32);
+        });
+
+        center_page
+    });
+
+    if output.inner != doc.current_page && !ctx.wants_keyboard_input() {
+        doc.current_page = output.inner;
+        doc.page_input = output.inner.to_string();
+    }
+}
+
+fn render_single_page_viewport(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    doc: &mut DocumentSession,
+    engine: &PdfEngine,
+    p: Palette,
+) {
+    let page_num = doc.current_page;
+    let mut renders_done = 0_usize;
+    doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
+
+    // Flip whole page on vertical wheel when Ctrl is not held.
+    let (wheel_y, cmd_held) = ctx.input(|i| (i.smooth_scroll_delta.y, i.modifiers.command));
+    if !cmd_held && wheel_y.abs() > 12.0_f32 {
+        if wheel_y < 0.0_f32 && doc.current_page < doc.total_pages {
+            doc.set_page(doc.current_page + 1, false);
+        } else if wheel_y > 0.0_f32 && doc.current_page > 1 {
+            doc.set_page(doc.current_page - 1, false);
+        }
+    }
+
+    let display_width = BASE_PAGE_WIDTH * doc.zoom;
+    let display_size = Vec2::new(display_width, display_width * doc.page_aspect(page_num));
+
+    egui::ScrollArea::both()
+        .id_salt("lumapdf_single_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(28.0_f32);
+                let (slot_rect, _) = ui.allocate_exact_size(display_size, Sense::hover());
+                draw_page_slot(ui, slot_rect, doc, page_num, p);
+                ui.add_space(36.0_f32);
+            });
+        });
+}
+
+fn draw_page_slot(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    doc: &DocumentSession,
+    page_num: usize,
+    p: Palette,
+) {
+    let painter = ui.painter();
+    let shadow = Shadow {
+        offset: egui::vec2(0.0_f32, 4.0_f32),
+        blur: 14.0_f32,
+        spread: 0.0_f32,
+        color: p.page_shadow,
+    };
+    painter.add(shadow.as_shape(rect, Rounding::same(4.0_f32)));
+    painter.rect_filled(rect, Rounding::same(4.0_f32), Color32::WHITE);
+
+    if let Some(cached) = doc.page_cache.get(&page_num) {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0_f32, 0.0_f32), egui::pos2(1.0_f32, 1.0_f32));
+        painter.image(cached.texture.id(), rect, uv, Color32::WHITE);
+    } else if let Some(err) = doc.render_errors.get(&page_num) {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("Couldn't render page {page_num}: {err}"),
+            egui::FontId::proportional(13.0_f32),
+            p.error_ink,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("Page {page_num}"),
+            egui::FontId::proportional(13.0_f32),
+            p.ink_muted,
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        Rounding::same(4.0_f32),
+        Stroke::new(1.0_f32, p.border_subtle),
+    );
 }
 
 impl eframe::App for LumaPdfApp {
