@@ -17,6 +17,7 @@ const MAX_RECENT_FILES: usize = 5;
 const MAX_CACHED_PAGES: usize = 10;
 const MAX_RENDERS_PER_FRAME: usize = 1;
 const PAGE_GAP: f32 = 20.0_f32;
+const HORIZONTAL_PADDING: f32 = 24.0_f32;
 const BASE_PAGE_WIDTH: f32 = 680.0_f32;
 const MIN_ZOOM: f32 = 0.5_f32;
 const MAX_ZOOM: f32 = 3.0_f32;
@@ -840,6 +841,9 @@ fn render_continuous_viewport(
     p: Palette,
 ) {
     let display_width = BASE_PAGE_WIDTH * doc.zoom;
+    let viewport_width = ui.available_width().max(1.0_f32);
+    let content_width = viewport_width.max(display_width + HORIZONTAL_PADDING * 2.0_f32);
+    let page_x_offset = ((content_width - display_width) * 0.5_f32).max(HORIZONTAL_PADDING);
     let total_pages = doc.total_pages;
     let mut renders_done = 0_usize;
 
@@ -862,45 +866,49 @@ fn render_continuous_viewport(
     }
 
     let output = scroll_area.show(ui, |ui| {
+        ui.set_min_width(content_width);
         let clip_top = ui.clip_rect().top();
         let clip_bottom = ui.clip_rect().bottom();
         let viewport_center_y = (clip_top + clip_bottom) * 0.5_f32;
         let mut center_page = doc.current_page;
         let mut best_dist = f32::INFINITY;
 
-        ui.vertical_centered(|ui| {
-            ui.add_space(24.0_f32);
+        ui.add_space(24.0_f32);
 
-            for page_num in 1..=total_pages {
-                let page_height = display_width * doc.page_aspect(page_num);
-                let page_size = Vec2::new(display_width, page_height);
-                let (slot_rect, _) = ui.allocate_exact_size(page_size, Sense::hover());
+        for page_num in 1..=total_pages {
+            let page_height = display_width * doc.page_aspect(page_num);
+            let page_size = Vec2::new(display_width, page_height);
+            let (row_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_width, page_height), Sense::hover());
+            let slot_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.left() + page_x_offset, row_rect.top()),
+                page_size,
+            );
 
-                let dist = (slot_rect.center().y - viewport_center_y).abs();
-                if dist < best_dist {
-                    best_dist = dist;
-                    center_page = page_num;
-                }
-
-                let is_near_view = slot_rect.bottom() >= clip_top - page_height
-                    && slot_rect.top() <= clip_bottom + page_height;
-
-                if is_near_view {
-                    doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
-                }
-
-                let is_visible = slot_rect.bottom() >= clip_top - 40.0_f32
-                    && slot_rect.top() <= clip_bottom + 40.0_f32;
-
-                if is_visible {
-                    draw_page_slot(ui, slot_rect, doc, page_num, p);
-                }
-
-                ui.add_space(PAGE_GAP);
+            let dist = (slot_rect.center().y - viewport_center_y).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                center_page = page_num;
             }
 
-            ui.add_space(16.0_f32);
-        });
+            let is_near_view = slot_rect.bottom() >= clip_top - page_height
+                && slot_rect.top() <= clip_bottom + page_height;
+
+            if is_near_view {
+                doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
+            }
+
+            let is_visible = slot_rect.bottom() >= clip_top - 40.0_f32
+                && slot_rect.top() <= clip_bottom + 40.0_f32;
+
+            if is_visible {
+                draw_page_slot(ui, slot_rect, doc, page_num, p);
+            }
+
+            ui.add_space(PAGE_GAP);
+        }
+
+        ui.add_space(16.0_f32);
 
         center_page
     });
@@ -922,15 +930,18 @@ fn render_single_page_viewport(
     let mut renders_done = 0_usize;
     doc.ensure_page_rendered(ctx, engine, page_num, &mut renders_done);
 
-    // Flip whole page on vertical wheel when not zooming or holding Ctrl.
-    let (wheel_y, cmd_held, zooming) = ctx.input(|i| {
+    // Flip whole page on clear vertical wheel only (ignore pinch zoom & horizontal pans).
+    let (wheel_x, wheel_y, cmd_held, zooming) = ctx.input(|i| {
         (
+            i.smooth_scroll_delta.x,
             i.smooth_scroll_delta.y,
             i.modifiers.command,
             (i.zoom_delta() - 1.0_f32).abs() > ZOOM_EPSILON,
         )
     });
-    if !cmd_held && !zooming && wheel_y.abs() > 12.0_f32 {
+    let is_vertical_swipe =
+        wheel_y.abs() > 12.0_f32 && wheel_y.abs() > wheel_x.abs() * 1.5_f32;
+    if !cmd_held && !zooming && is_vertical_swipe {
         if wheel_y < 0.0_f32 && doc.current_page < doc.total_pages {
             doc.set_page(doc.current_page + 1, false);
         } else if wheel_y > 0.0_f32 && doc.current_page > 1 {
@@ -940,17 +951,24 @@ fn render_single_page_viewport(
 
     let display_width = BASE_PAGE_WIDTH * doc.zoom;
     let display_size = Vec2::new(display_width, display_width * doc.page_aspect(page_num));
+    let viewport_width = ui.available_width().max(1.0_f32);
+    let content_width = viewport_width.max(display_width + HORIZONTAL_PADDING * 2.0_f32);
+    let page_x_offset = ((content_width - display_width) * 0.5_f32).max(HORIZONTAL_PADDING);
 
     egui::ScrollArea::both()
         .id_salt("lumapdf_single_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(28.0_f32);
-                let (slot_rect, _) = ui.allocate_exact_size(display_size, Sense::hover());
-                draw_page_slot(ui, slot_rect, doc, page_num, p);
-                ui.add_space(36.0_f32);
-            });
+            ui.set_min_width(content_width);
+            ui.add_space(28.0_f32);
+            let (row_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_width, display_size.y), Sense::hover());
+            let slot_rect = egui::Rect::from_min_size(
+                egui::pos2(row_rect.left() + page_x_offset, row_rect.top()),
+                display_size,
+            );
+            draw_page_slot(ui, slot_rect, doc, page_num, p);
+            ui.add_space(36.0_f32);
         });
 }
 
