@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod pdf_engine;
 mod theme;
 
 use std::path::PathBuf;

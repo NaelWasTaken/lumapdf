@@ -2,10 +2,13 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     self, Align, Align2, Color32, Frame, Key, Layout, Margin, RichText, Rounding, Sense, Shadow,
-    Stroke, Vec2,
+    Stroke, TextureHandle, Vec2,
 };
 
-use crate::theme::{self, Palette, ReaderTheme, RADIUS_CARD, RADIUS_CONTROL, SIDEBAR_WIDTH, TOOLBAR_HEIGHT};
+use crate::pdf_engine::PdfEngine;
+use crate::theme::{
+    self, Palette, ReaderTheme, RADIUS_CARD, RADIUS_CONTROL, SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
+};
 
 const MAX_RECENT_FILES: usize = 5;
 const MIN_ZOOM: f32 = 0.5;
@@ -19,7 +22,6 @@ struct RecentEntry {
     page_count_label: String,
 }
 
-#[derive(Debug, Clone)]
 struct DocumentSession {
     path: PathBuf,
     file_name: String,
@@ -27,11 +29,14 @@ struct DocumentSession {
     total_pages: usize,
     page_input: String,
     zoom: f32,
-    outline: Vec<(&'static str, usize)>,
+    outline: Vec<(String, usize)>,
+    rendered_key: Option<(usize, u32)>,
+    page_texture: Option<TextureHandle>,
+    render_error: Option<String>,
 }
 
 impl DocumentSession {
-    fn from_path(path: PathBuf) -> Result<Self, String> {
+    fn from_path(path: PathBuf, engine: &PdfEngine) -> Result<Self, String> {
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -50,8 +55,8 @@ impl DocumentSession {
             return Err(format!("File not found: {file_name}"));
         }
 
-        // Phase 1 UI shell placeholder metadata until PDFium worker is wired in Phase 2.
-        let total_pages = 12;
+        let (total_pages, outline) = engine.document_info(&path)?;
+
         Ok(Self {
             path,
             file_name,
@@ -59,28 +64,55 @@ impl DocumentSession {
             total_pages,
             page_input: "1".to_owned(),
             zoom: 1.0,
-            outline: vec![
-                ("01. Introduction", 1),
-                ("02. Overview", 3),
-                ("03. Details", 6),
-                ("04. Summary", 10),
-            ],
+            outline,
+            rendered_key: None,
+            page_texture: None,
+            render_error: None,
         })
     }
 
     fn set_page(&mut self, page: usize) {
         let clamped = page.clamp(1, self.total_pages);
-        self.current_page = clamped;
-        self.page_input = clamped.to_string();
+        if self.current_page != clamped {
+            self.current_page = clamped;
+            self.page_input = clamped.to_string();
+            self.rendered_key = None;
+        }
     }
 
     fn set_zoom(&mut self, zoom: f32) {
-        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let clamped = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (self.zoom - clamped).abs() > f32::EPSILON {
+            self.zoom = clamped;
+        }
+    }
+
+    fn ensure_page_rendered(&mut self, ctx: &egui::Context, engine: &PdfEngine) {
+        let zoom_key = (self.zoom * 100.0_f32).round() as u32;
+        let key = (self.current_page, zoom_key);
+        if self.rendered_key == Some(key) {
+            return;
+        }
+
+        let ppp = ctx.pixels_per_point();
+        match engine.render_page_texture(ctx, &self.path, self.current_page, self.zoom, ppp) {
+            Ok(texture) => {
+                self.page_texture = Some(texture);
+                self.render_error = None;
+                self.rendered_key = Some(key);
+            }
+            Err(err) => {
+                self.page_texture = None;
+                self.render_error = Some(err);
+                self.rendered_key = Some(key);
+            }
+        }
     }
 }
 
 pub struct LumaPdfApp {
     theme: ReaderTheme,
+    pdf_engine: Option<PdfEngine>,
     document: Option<DocumentSession>,
     recent_files: Vec<RecentEntry>,
     sidebar_open: bool,
@@ -95,15 +127,21 @@ impl LumaPdfApp {
         let theme = ReaderTheme::Light;
         theme::apply_theme(&cc.egui_ctx, theme);
 
+        let (pdf_engine, error_message) = match PdfEngine::load_from_exe_dir() {
+            Ok(engine) => (Some(engine), None),
+            Err(err) => (None, Some(err)),
+        };
+
         let mut app = Self {
             theme,
+            pdf_engine,
             document: None,
             recent_files: Vec::new(),
             sidebar_open: false,
             search_open: false,
             search_query: String::new(),
             focus_search_next_frame: false,
-            error_message: None,
+            error_message,
         };
 
         if let Some(path) = initial_path {
@@ -130,7 +168,15 @@ impl LumaPdfApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
-        match DocumentSession::from_path(path.clone()) {
+        let Some(engine) = self.pdf_engine.as_ref() else {
+            self.error_message = Some(
+                "pdfium.dll was not found next to lumapdf.exe. Keep both files in the same folder."
+                    .to_owned(),
+            );
+            return;
+        };
+
+        match DocumentSession::from_path(path, engine) {
             Ok(doc) => {
                 self.push_recent(&doc.path, &doc.file_name, doc.total_pages);
                 self.document = Some(doc);
@@ -167,10 +213,8 @@ impl LumaPdfApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(file) = dropped.into_iter().next() {
-            if let Some(path) = file.path {
-                self.open_path(path);
-            }
+        if let Some(path) = dropped.into_iter().next().and_then(|file| file.path) {
+            self.open_path(path);
         }
     }
 
@@ -376,7 +420,7 @@ impl LumaPdfApp {
                                 {
                                     doc.set_zoom(doc.zoom - ZOOM_STEP);
                                 }
-                                let zoom_label = format!("{}%", (doc.zoom * 100.0).round());
+                                let zoom_label = format!("{}%", (doc.zoom * 100.0_f32).round());
                                 if ui
                                     .button(RichText::new(zoom_label).color(p.ink_primary))
                                     .on_hover_text("Reset zoom to 100% (Ctrl+0)")
@@ -448,6 +492,15 @@ impl LumaPdfApp {
                 ui.label(RichText::new("Contents").strong().color(p.ink_primary));
                 ui.add_space(10.0);
 
+                if doc.outline.is_empty() {
+                    ui.label(
+                        RichText::new("No outline in this PDF.")
+                            .small()
+                            .color(p.ink_muted),
+                    );
+                    return;
+                }
+
                 let mut clicked_page: Option<usize> = None;
                 for (title, page) in &doc.outline {
                     let selected = doc.current_page == *page;
@@ -455,7 +508,7 @@ impl LumaPdfApp {
                         Vec2::new(ui.available_width(), 28.0),
                         egui::SelectableLabel::new(
                             selected,
-                            RichText::new(*title).color(if selected {
+                            RichText::new(title.as_str()).color(if selected {
                                 p.accent
                             } else {
                                 p.ink_primary
@@ -571,74 +624,59 @@ impl LumaPdfApp {
         }
     }
 
-    fn render_document_viewport(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let Some(doc) = self.document.as_ref() else {
+    fn render_document_viewport(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, p: Palette) {
+        let Some(engine) = self.pdf_engine.as_ref() else {
+            return;
+        };
+        let Some(doc) = self.document.as_mut() else {
             return;
         };
 
-        let base_width = 620.0 * doc.zoom;
-        let base_height = base_width * 1.414; // A4 proportion
+        doc.ensure_page_rendered(ctx, engine);
 
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(32.0);
+                    ui.add_space(28.0);
 
-                    Frame::none()
-                        .fill(if p.is_dark {
-                            Color32::from_rgb(0x23, 0x23, 0x25)
+                    if let Some(texture) = doc.page_texture.as_ref() {
+                        let tex_size = texture.size_vec2();
+                        let aspect = if tex_size.x > 0.0_f32 {
+                            tex_size.y / tex_size.x
                         } else {
-                            Color32::WHITE
-                        })
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                        .rounding(Rounding::same(6.0))
-                        .shadow(Shadow {
-                            offset: egui::vec2(0.0, 6.0),
-                            blur: 20.0,
-                            spread: 0.0,
-                            color: p.page_shadow,
-                        })
-                        .inner_margin(Margin::symmetric(48.0 * doc.zoom, 48.0 * doc.zoom))
-                        .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(base_width, base_height));
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Page {}", doc.current_page))
-                                        .size(22.0 * doc.zoom)
-                                        .strong()
-                                        .color(p.ink_primary),
-                                );
-                                ui.add_space(10.0 * doc.zoom);
-                                ui.label(
-                                    RichText::new(&doc.file_name)
-                                        .size(14.0 * doc.zoom)
-                                        .color(p.ink_muted),
-                                );
-                                ui.add_space(20.0 * doc.zoom);
-                                ui.label(
-                                    RichText::new(
-                                        "UI shell ready. PDFium page rendering connects in Phase 2.",
-                                    )
-                                    .size(13.0 * doc.zoom)
-                                    .color(p.ink_muted),
-                                );
+                            1.414_f32
+                        };
+                        let display_width = 680.0_f32 * doc.zoom;
+                        let display_size = Vec2::new(display_width, display_width * aspect);
 
-                                if !self.search_query.is_empty() {
-                                    ui.add_space(16.0 * doc.zoom);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Active search query: \"{}\"",
-                                            self.search_query
-                                        ))
-                                        .size(12.5 * doc.zoom)
-                                        .color(p.accent),
-                                    );
-                                }
+                        Frame::none()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .rounding(Rounding::same(4.0))
+                            .shadow(Shadow {
+                                offset: egui::vec2(0.0, 6.0),
+                                blur: 20.0,
+                                spread: 0.0,
+                                color: p.page_shadow,
+                            })
+                            .show(ui, |ui| {
+                                ui.image(egui::load::SizedTexture::new(texture.id(), display_size));
                             });
-                        });
+                    } else if let Some(err) = &doc.render_error {
+                        Frame::none()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                            .rounding(Rounding::same(RADIUS_CARD))
+                            .inner_margin(Margin::symmetric(32.0, 28.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Couldn't render page").strong().color(p.error_ink));
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(err).small().color(p.ink_muted));
+                            });
+                    }
 
-                    ui.add_space(40.0);
+                    ui.add_space(36.0);
                 });
             });
     }
@@ -658,7 +696,7 @@ impl eframe::App for LumaPdfApp {
             .frame(Frame::none().fill(p.canvas))
             .show(ctx, |ui| {
                 if self.document.is_some() {
-                    self.render_document_viewport(ui, p);
+                    self.render_document_viewport(ctx, ui, p);
                 } else {
                     self.render_empty_state(ui, p);
                 }
