@@ -3,6 +3,13 @@ use std::path::Path;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use pdfium_render::prelude::*;
 
+pub struct DocumentMetadata {
+    pub total_pages: usize,
+    pub outline: Vec<(String, usize)>,
+    /// Height / width ratio per page (0-indexed) for accurate placeholder layout.
+    pub page_aspects: Vec<f32>,
+}
+
 pub struct PdfEngine {
     pdfium: Pdfium,
 }
@@ -29,7 +36,7 @@ impl PdfEngine {
         })
     }
 
-    pub fn document_info(&self, path: &Path) -> Result<(usize, Vec<(String, usize)>), String> {
+    pub fn document_info(&self, path: &Path) -> Result<DocumentMetadata, String> {
         let doc = self
             .pdfium
             .load_pdf_from_file(path, None)
@@ -40,9 +47,21 @@ impl PdfEngine {
             return Err("This PDF has no pages.".to_owned());
         }
 
+        let mut page_aspects = Vec::with_capacity(total_pages);
+        for page in doc.pages().iter() {
+            let w = page.width().value;
+            let h = page.height().value;
+            let aspect = if w > 0.0_f32 && h > 0.0_f32 {
+                (h / w).clamp(0.25_f32, 4.0_f32)
+            } else {
+                1.414_f32
+            };
+            page_aspects.push(aspect);
+        }
+
         let mut outline = Vec::new();
         for bookmark in doc.bookmarks().iter() {
-            if outline.len() >= 200 {
+            if outline.len() >= 300 {
                 break;
             }
             if let (Some(title), Some(page_index)) = (
@@ -53,7 +72,11 @@ impl PdfEngine {
             }
         }
 
-        Ok((total_pages, outline))
+        Ok(DocumentMetadata {
+            total_pages,
+            outline,
+            page_aspects,
+        })
     }
 
     pub fn render_page_texture(
@@ -77,7 +100,7 @@ impl PdfEngine {
 
         let target_width = (680.0_f32 * zoom * pixels_per_point)
             .round()
-            .clamp(320.0_f32, 3200.0_f32) as i32;
+            .clamp(320.0_f32, 2800.0_f32) as i32;
 
         let config = PdfRenderConfig::new()
             .set_target_width(target_width)
